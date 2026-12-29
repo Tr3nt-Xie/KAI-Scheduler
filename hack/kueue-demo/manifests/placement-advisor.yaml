@@ -1,22 +1,22 @@
 # Copyright 2026 NVIDIA CORPORATION
 # SPDX-License-Identifier: Apache-2.0
 #
-# The KAI admission check controller, deployed next to the scheduler. It reads the scheduler's
+# The KAI placement advisor with its Kueue frontend, deployed next to the scheduler. It reads the scheduler's
 # configuration from the same ConfigMap; install_admission in lib.sh copies the scheduler's flags into args.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: kai-kueue-admission
+  name: kai-placement-advisor
   namespace: kai-scheduler
 ---
 # Read access to everything a scheduling snapshot reads.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kai-kueue-admission-scheduler-read
+  name: kai-placement-advisor-scheduler-read
 subjects:
 - kind: ServiceAccount
-  name: kai-kueue-admission
+  name: kai-placement-advisor
   namespace: kai-scheduler
 roleRef:
   kind: ClusterRole
@@ -26,11 +26,11 @@ roleRef:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kai-kueue-admission
+  name: kai-placement-advisor
 rules:
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["workloads"]
-  verbs: ["get", "list", "watch", "patch"]
+  verbs: ["get", "list", "watch"]
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["workloads/status"]
   verbs: ["update"]
@@ -40,51 +40,54 @@ rules:
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["admissionchecks/status"]
   verbs: ["update"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
 - apiGroups: [""]
-  resources: ["pods"]
-  verbs: ["get", "list", "watch"]
+  resources: ["events"]
+  verbs: ["create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kai-kueue-admission
+  name: kai-placement-advisor
 subjects:
 - kind: ServiceAccount
-  name: kai-kueue-admission
+  name: kai-placement-advisor
   namespace: kai-scheduler
 roleRef:
   kind: ClusterRole
-  name: kai-kueue-admission
+  name: kai-placement-advisor
   apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: kai-kueue-admission
+  name: kai-placement-advisor
   namespace: kai-scheduler
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: kai-kueue-admission
+      app: kai-placement-advisor
   template:
     metadata:
       labels:
-        app: kai-kueue-admission
+        app: kai-placement-advisor
     spec:
-      serviceAccountName: kai-kueue-admission
+      serviceAccountName: kai-placement-advisor
       containers:
-      - name: kai-kueue-admission
-        image: kai-kueue-admission:demo
+      - name: kai-placement-advisor
+        image: placement-advisor:demo
         imagePullPolicy: Never
         args:
         - --scheduler-conf=/etc/config/config.yaml
         - --scheduler-name=kai-scheduler
         - --namespace=kai-scheduler
-        - --preemption-delay=60s
+        - --kueue-preemption-delay=60s
         - --v=3
         readinessProbe:
-          httpGet: {path: /healthz, port: 8081}
+          httpGet: {path: /readyz, port: 8081}
         volumeMounts:
         - name: config
           mountPath: /etc/config/config.yaml

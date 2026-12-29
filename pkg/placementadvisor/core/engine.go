@@ -1,22 +1,20 @@
 // Copyright 2026 NVIDIA CORPORATION
 // SPDX-License-Identifier: Apache-2.0
 
-// Package shadow runs KAI scheduling sessions that place projected jobs next to the real cluster state
-// and record the outcome, without writing anything to the cluster.
-package shadow
+package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
-	"slices"
-	"sync"
 	"time"
 
 	nrtclientset "github.com/k8stopologyawareschedwg/noderesourcetopology-api/pkg/generated/clientset/versioned"
-	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/api/common_info"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/cache"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/cache/cluster_info/data_lister"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/conf"
@@ -36,9 +34,8 @@ type Params struct {
 	Now             func() time.Time
 }
 
-// Shadow evaluates projected jobs with the scheduler's own actions and plugins.
-// Evaluations are serialized: each one owns the projected objects for the length of its session.
-type Shadow struct {
+// Engine evaluates requests with the scheduler's own actions and plugins, one cycle at a time.
+type Engine struct {
 	cache   *recordingCache
 	overlay *overlayLister
 	config  *conf.SchedulerConfiguration
@@ -47,11 +44,13 @@ type Shadow struct {
 	mux     *http.ServeMux
 	now     func() time.Time
 
-	mu       sync.Mutex
-	sessions int
+	synced chan struct{}
+	// slot holds a token while a cycle runs, so waiting for it can honor a context.
+	slot   chan struct{}
+	cycles int
 }
 
-func New(params Params) (*Shadow, error) {
+func New(params Params) (*Engine, error) {
 	actions, err := conf_util.GetActionsFromConfig(params.Config)
 	if err != nil {
 		return nil, fmt.Errorf("resolving scheduler actions: %w", err)
@@ -63,15 +62,17 @@ func New(params Params) (*Shadow, error) {
 		}
 	}
 
-	shadow := &Shadow{
+	engine := &Engine{
 		config:  params.Config,
 		params:  params.SchedulerParams,
 		actions: actions,
 		mux:     http.NewServeMux(),
 		now:     params.Now,
+		synced:  make(chan struct{}),
+		slot:    make(chan struct{}, 1),
 	}
-	if shadow.now == nil {
-		shadow.now = time.Now
+	if engine.now == nil {
+		engine.now = time.Now
 	}
 
 	schedulerParams := params.SchedulerParams
@@ -92,50 +93,82 @@ func New(params Params) (*Shadow, error) {
 		// Turns off the event sink, PodGroup status writes and stale BindRequest cleanup.
 		NoActions: true,
 		DataListerWrapper: func(inner data_lister.DataLister) data_lister.DataLister {
-			shadow.overlay = newOverlayLister(inner)
-			return shadow.overlay
+			engine.overlay = newOverlayLister(inner)
+			return engine.overlay
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating scheduler cache: %w", err)
 	}
-	shadow.cache = &recordingCache{Cache: innerCache}
-	return shadow, nil
+	engine.cache = &recordingCache{Cache: innerCache}
+	return engine, nil
 }
 
-// Run starts the informers and waits for them to sync.
-func (s *Shadow) Run(stopCh <-chan struct{}) {
-	s.cache.Run(stopCh)
-	s.cache.WaitForCacheSync(stopCh)
-}
-
-// Evaluate runs one session with the committed jobs and the candidate projected into the cluster,
-// and returns the candidate's verdict. Committed jobs are expected to start soon (admitted, pods not
-// yet created), so they compete in the session as pending jobs.
-func (s *Shadow) Evaluate(candidate ProjectedJob, committed []ProjectedJob) (Verdict, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var podGroups []*v2alpha2.PodGroup
-	var pods []*v1.Pod
-	for _, job := range slices.Concat(committed, []ProjectedJob{candidate}) {
-		podGroup, jobPods := job.render(s.params.SchedulerName)
-		podGroups = append(podGroups, podGroup)
-		pods = append(pods, jobPods...)
+// Start runs the informers until ctx ends. It implements the controller-runtime Runnable interface.
+func (e *Engine) Start(ctx context.Context) error {
+	e.cache.Run(ctx.Done())
+	e.cache.WaitForCacheSync(ctx.Done())
+	if ctx.Err() != nil {
+		return nil
 	}
-	s.overlay.set(podGroups, pods)
-	defer s.overlay.clear()
-	s.cache.reset()
+	close(e.synced)
+	<-ctx.Done()
+	return nil
+}
 
-	s.sessions++
-	ssn, err := framework.OpenSession(s.cache, s.config, s.params, fmt.Sprintf("shadow-%d", s.sessions), s.mux)
+// NeedLeaderElection is false: the engine writes nothing, so every replica runs it.
+func (e *Engine) NeedLeaderElection() bool {
+	return false
+}
+
+// Synced reports whether the informers have synced.
+func (e *Engine) Synced() bool {
+	select {
+	case <-e.synced:
+		return true
+	default:
+		return false
+	}
+}
+
+// Evaluate runs one cycle with the request added to the cluster state and returns its verdict.
+// It waits for the informers to sync and for any running cycle to finish, unless ctx ends first.
+func (e *Engine) Evaluate(ctx context.Context, req Request) (Verdict, error) {
+	if req.PodGroup == nil {
+		return Verdict{}, errors.New("request has no PodGroup")
+	}
+	select {
+	case <-e.synced:
+	case <-ctx.Done():
+		return Verdict{}, fmt.Errorf("waiting for the scheduler cache to sync: %w", ctx.Err())
+	}
+	select {
+	case e.slot <- struct{}{}:
+	case <-ctx.Done():
+		return Verdict{}, fmt.Errorf("waiting for a running cycle: %w", ctx.Err())
+	}
+	defer func() { <-e.slot }()
+
+	e.overlay.set([]*v2alpha2.PodGroup{req.PodGroup}, req.Pods)
+	defer e.overlay.clear()
+	e.cache.reset()
+
+	e.cycles++
+	snapshotTime := e.now()
+	ssn, err := framework.OpenSession(e.cache, e.config, e.params, fmt.Sprintf("advisor-%d", e.cycles), e.mux)
 	if err != nil {
 		return Verdict{}, fmt.Errorf("opening session: %w", err)
 	}
 	defer framework.CloseSession(ssn)
 
-	for _, action := range s.actions {
+	for _, action := range e.actions {
 		action.Execute(ssn)
 	}
-	return s.cache.verdictFor(&candidate, ssn.ClusterInfo.PodGroupInfos[candidate.PodGroupID()], s.now()), nil
+
+	podGroupID := common_info.NewPodGroupID(req.PodGroup.Namespace, req.PodGroup.Name)
+	minMember := int32(1)
+	if req.PodGroup.Spec.MinMember != nil {
+		minMember = *req.PodGroup.Spec.MinMember
+	}
+	return e.cache.verdictFor(ssn.ClusterInfo.PodGroupInfos[podGroupID], minMember, snapshotTime), nil
 }

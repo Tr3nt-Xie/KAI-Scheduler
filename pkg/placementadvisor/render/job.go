@@ -1,7 +1,9 @@
 // Copyright 2026 NVIDIA CORPORATION
 // SPDX-License-Identifier: Apache-2.0
 
-package shadow
+// Package render builds core requests from a workload description, for frontends whose workloads
+// don't exist as pods and PodGroups in the cluster yet.
+package render
 
 import (
 	"fmt"
@@ -10,25 +12,24 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/api/common_info"
+	"github.com/kai-scheduler/KAI-scheduler/pkg/placementadvisor/core"
 	commonconstants "github.com/kai-scheduler/api/constants"
 	"github.com/kai-scheduler/api/scheduling/v2alpha2"
 )
 
-// projectedNamePrefix keeps projected PodGroups and pods apart from real objects of the same name.
-const projectedNamePrefix = "projected-"
+// namePrefix keeps rendered PodGroups and pods apart from real objects of the same name.
+const namePrefix = "advisor-"
 
-// PodSet is a group of identical pods the projected job is expected to create.
+// PodSet is a group of identical pods the workload is expected to create.
 type PodSet struct {
 	Name     string
 	Count    int32
 	Template v1.PodTemplateSpec
 }
 
-// ProjectedJob is the PodGroup and pods a workload is expected to create once admitted.
-type ProjectedJob struct {
-	Namespace string
-	// Name identifies the job, typically the Kueue Workload name.
+// Job describes the PodGroup and pods a workload is expected to create.
+type Job struct {
+	Namespace         string
 	Name              string
 	UID               types.UID
 	Queue             string
@@ -42,23 +43,13 @@ type ProjectedJob struct {
 	PodSets           []PodSet
 }
 
-func (j *ProjectedJob) podGroupName() string {
-	return projectedNamePrefix + j.Name
-}
-
-// PodGroupID is the ID the projected job has in a session.
-func (j *ProjectedJob) PodGroupID() common_info.PodGroupID {
-	return common_info.NewPodGroupID(j.Namespace, j.podGroupName())
-}
-
-func (j *ProjectedJob) render(schedulerName string) (*v2alpha2.PodGroup, []*v1.Pod) {
-	minMember := j.MinMember
-	if minMember <= 0 {
-		minMember = 1
-	}
+// Request renders the job into a core request whose pods are owned by schedulerName.
+func (j *Job) Request(id, schedulerName string) core.Request {
+	podGroupName := namePrefix + j.Name
+	minMember := max(j.MinMember, 1)
 	podGroup := &v2alpha2.PodGroup{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              j.podGroupName(),
+			Name:              podGroupName,
 			Namespace:         j.Namespace,
 			UID:               types.UID(fmt.Sprintf("%s-podgroup", j.UID)),
 			CreationTimestamp: j.CreationTimestamp,
@@ -76,16 +67,16 @@ func (j *ProjectedJob) render(schedulerName string) (*v2alpha2.PodGroup, []*v1.P
 	var pods []*v1.Pod
 	for _, podSet := range j.PodSets {
 		for i := range podSet.Count {
-			pods = append(pods, j.renderPod(podSet, i, schedulerName))
+			pods = append(pods, j.renderPod(podGroupName, podSet, i, schedulerName))
 		}
 	}
-	return podGroup, pods
+	return core.Request{ID: id, PodGroup: podGroup, Pods: pods}
 }
 
-func (j *ProjectedJob) renderPod(podSet PodSet, index int32, schedulerName string) *v1.Pod {
+func (j *Job) renderPod(podGroupName string, podSet PodSet, index int32, schedulerName string) *v1.Pod {
 	template := podSet.Template.DeepCopy()
 	annotations := copyMap(template.Annotations)
-	annotations[commonconstants.PodGroupAnnotationForPod] = j.podGroupName()
+	annotations[commonconstants.PodGroupAnnotationForPod] = podGroupName
 	labels := copyMap(template.Labels)
 	for key, value := range j.NodePoolLabels {
 		labels[key] = value
@@ -93,7 +84,7 @@ func (j *ProjectedJob) renderPod(podSet PodSet, index int32, schedulerName strin
 
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              fmt.Sprintf("%s%s-%s-%d", projectedNamePrefix, j.Name, podSet.Name, index),
+			Name:              fmt.Sprintf("%s-%s-%d", podGroupName, podSet.Name, index),
 			Namespace:         j.Namespace,
 			UID:               types.UID(fmt.Sprintf("%s-%s-%d", j.UID, podSet.Name, index)),
 			CreationTimestamp: j.CreationTimestamp,

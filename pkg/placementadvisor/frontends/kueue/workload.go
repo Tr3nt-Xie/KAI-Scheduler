@@ -1,7 +1,7 @@
 // Copyright 2026 NVIDIA CORPORATION
 // SPDX-License-Identifier: Apache-2.0
 
-package controller
+package kueue
 
 import (
 	"fmt"
@@ -13,7 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	"github.com/kai-scheduler/KAI-scheduler/pkg/kueueadmission/shadow"
+	"github.com/kai-scheduler/KAI-scheduler/pkg/placementadvisor/render"
 	podgrouperconstants "github.com/kai-scheduler/api/podgrouper/constants"
 	"github.com/kai-scheduler/api/scheduling/v2alpha2"
 )
@@ -98,23 +98,6 @@ func (w *workload) check(name string) *admissionCheckState {
 	return nil
 }
 
-func (w *workload) priority() int32 {
-	if w.Spec.Priority == nil {
-		return 0
-	}
-	return *w.Spec.Priority
-}
-
-// jobOwnerName returns the name of the batch Job that owns the workload, once there is one.
-func (w *workload) jobOwnerName() string {
-	for _, owner := range w.OwnerReferences {
-		if owner.Kind == "Job" {
-			return owner.Name
-		}
-	}
-	return ""
-}
-
 type projectionOptions struct {
 	queueLabelKey    string
 	nodePoolLabelKey string
@@ -124,13 +107,13 @@ type projectionOptions struct {
 // project builds the PodGroup the podgrouper is expected to create for the workload's batch Job.
 // The gang size is read from the batch-min-member annotation on the pod template, since the Job
 // itself may not exist yet in this cluster; without it, a Job's PodGroup has a minimum of one pod.
-func (w *workload) project(options projectionOptions) (shadow.ProjectedJob, error) {
+func (w *workload) project(options projectionOptions) (render.Job, error) {
 	if len(w.Spec.PodSets) == 0 {
-		return shadow.ProjectedJob{}, fmt.Errorf("workload %s has no pod sets", w.key())
+		return render.Job{}, fmt.Errorf("workload %s has no pod sets", w.key())
 	}
 	template := w.Spec.PodSets[0].Template
 
-	job := shadow.ProjectedJob{
+	job := render.Job{
 		Namespace:         w.Namespace,
 		Name:              w.Name,
 		UID:               w.UID,
@@ -141,7 +124,7 @@ func (w *workload) project(options projectionOptions) (shadow.ProjectedJob, erro
 		CreationTimestamp: w.CreationTimestamp,
 	}
 	if job.Queue == "" {
-		return shadow.ProjectedJob{}, fmt.Errorf("workload %s has no %s label on its pod template", w.key(), options.queueLabelKey)
+		return render.Job{}, fmt.Errorf("workload %s has no %s label on its pod template", w.key(), options.queueLabelKey)
 	}
 	if job.PriorityClassName == "" && w.Spec.PriorityClassRef != nil && w.Spec.PriorityClassRef.Kind == priorityClassKind {
 		job.PriorityClassName = w.Spec.PriorityClassRef.Name
@@ -149,14 +132,14 @@ func (w *workload) project(options projectionOptions) (shadow.ProjectedJob, erro
 	if value, found := template.Labels[podgrouperconstants.PreemptibilityLabelKey]; found {
 		preemptibility, err := v2alpha2.ParsePreemptibility(value)
 		if err != nil {
-			return shadow.ProjectedJob{}, fmt.Errorf("workload %s: %w", w.key(), err)
+			return render.Job{}, fmt.Errorf("workload %s: %w", w.key(), err)
 		}
 		job.Preemptibility = preemptibility
 	}
 	if value, found := template.Annotations[podgrouperconstants.MinMemberOverrideKey]; found {
 		minMember, err := strconv.ParseInt(value, 10, 32)
 		if err != nil || minMember < 1 {
-			return shadow.ProjectedJob{}, fmt.Errorf("workload %s: invalid %s %q",
+			return render.Job{}, fmt.Errorf("workload %s: invalid %s %q",
 				w.key(), podgrouperconstants.MinMemberOverrideKey, value)
 		}
 		job.MinMember = int32(minMember)
@@ -166,7 +149,7 @@ func (w *workload) project(options projectionOptions) (shadow.ProjectedJob, erro
 	}
 
 	for _, set := range w.Spec.PodSets {
-		job.PodSets = append(job.PodSets, shadow.PodSet{Name: set.Name, Count: set.Count, Template: set.Template})
+		job.PodSets = append(job.PodSets, render.PodSet{Name: set.Name, Count: set.Count, Template: set.Template})
 	}
 	return job, nil
 }

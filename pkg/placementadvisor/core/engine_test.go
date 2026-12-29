@@ -1,9 +1,10 @@
 // Copyright 2026 NVIDIA CORPORATION
 // SPDX-License-Identifier: Apache-2.0
 
-package shadow
+package core_test
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,8 @@ import (
 
 	"github.com/kai-scheduler/KAI-scheduler/cmd/scheduler/app"
 	"github.com/kai-scheduler/KAI-scheduler/cmd/scheduler/app/options"
+	"github.com/kai-scheduler/KAI-scheduler/pkg/placementadvisor/core"
+	"github.com/kai-scheduler/KAI-scheduler/pkg/placementadvisor/render"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/actions"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/conf_util"
 	"github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/log"
@@ -34,8 +37,9 @@ import (
 )
 
 const (
-	testQueue     = "team-a"
-	testNamespace = "team-a"
+	testQueue       = "team-a"
+	testNamespace   = "team-a"
+	gpuResourceName = v1.ResourceName("nvidia.com/gpu")
 )
 
 var initOnce sync.Once
@@ -43,13 +47,13 @@ var initOnce sync.Once
 func initScheduler(t *testing.T) {
 	initOnce.Do(func() {
 		require.NoError(t, log.InitLoggers(0, false))
-		metrics.InitMetrics("shadow_test")
+		metrics.InitMetrics("advisor_test")
 		actions.InitDefaultActions()
 		plugins.InitDefaultPlugins()
 	})
 }
 
-func newTestShadow(t *testing.T, now time.Time, kubeObjects []runtime.Object, kaiObjects []runtime.Object) (*Shadow, *fake.Clientset, *kaifake.Clientset) {
+func newTestEngine(t *testing.T, now time.Time, kubeObjects []runtime.Object, kaiObjects []runtime.Object) (*core.Engine, *fake.Clientset, *kaifake.Clientset) {
 	initScheduler(t)
 
 	serverOptions := options.NewServerOption()
@@ -62,7 +66,7 @@ func newTestShadow(t *testing.T, now time.Time, kubeObjects []runtime.Object, ka
 
 	kubeClient := fake.NewSimpleClientset(kubeObjects...)
 	kaiClient := kaifake.NewSimpleClientset(kaiObjects...)
-	shadow, err := New(Params{
+	engine, err := core.New(core.Params{
 		KubeClient:      kubeClient,
 		KAIClient:       kaiClient,
 		DiscoveryClient: kubeClient.Discovery(),
@@ -72,10 +76,11 @@ func newTestShadow(t *testing.T, now time.Time, kubeObjects []runtime.Object, ka
 	})
 	require.NoError(t, err)
 
-	stopCh := make(chan struct{})
-	t.Cleanup(func() { close(stopCh) })
-	shadow.Run(stopCh)
-	return shadow, kubeClient, kaiClient
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = engine.Start(ctx) }()
+	require.Eventually(t, engine.Synced, 10*time.Second, 10*time.Millisecond)
+	return engine, kubeClient, kaiClient
 }
 
 func gpuNode(name string, gpus int64) *v1.Node {
@@ -155,8 +160,8 @@ func teamQueue() *enginev2.Queue {
 	}
 }
 
-func projected(name, priorityClassName string, pods int32, gpus int64, created time.Time) ProjectedJob {
-	return ProjectedJob{
+func job(name, priorityClassName string, pods int32, gpus int64, created time.Time) render.Job {
+	return render.Job{
 		Namespace:         testNamespace,
 		Name:              name,
 		UID:               types.UID("wl-uid-" + name),
@@ -164,7 +169,7 @@ func projected(name, priorityClassName string, pods int32, gpus int64, created t
 		PriorityClassName: priorityClassName,
 		MinMember:         pods,
 		CreationTimestamp: metav1.NewTime(created),
-		PodSets: []PodSet{{
+		PodSets: []render.PodSet{{
 			Name:  "main",
 			Count: pods,
 			Template: v1.PodTemplateSpec{
@@ -175,90 +180,84 @@ func projected(name, priorityClassName string, pods int32, gpus int64, created t
 	}
 }
 
-// halfFullCluster has two 8-GPU nodes; node-1 runs a low-priority 8-GPU job and node-2 is free.
-func halfFullCluster(t *testing.T, now time.Time) (*Shadow, *fake.Clientset, *kaifake.Clientset) {
+func request(j render.Job) core.Request {
+	return j.Request(j.Name, commonconstants.DefaultSchedulerName)
+}
+
+// testCluster has two 8-GPU nodes; node-1 runs a low-priority 8-GPU job, and node-2 runs a
+// high-priority 8-GPU job unless it is free.
+func testCluster(t *testing.T, now time.Time, node2Free bool) (*core.Engine, *fake.Clientset, *kaifake.Clientset) {
 	lowPod, lowPodGroup := runningJob("low-job", "node-1", "low", 8, now.Add(-10*time.Minute))
-	return newTestShadow(t, now,
-		[]runtime.Object{
-			gpuNode("node-1", 8), gpuNode("node-2", 8), lowPod,
-			priorityClass("low", 40), priorityClass("high", 1000),
-		},
-		[]runtime.Object{teamQueue(), lowPodGroup},
-	)
+	kubeObjects := []runtime.Object{
+		gpuNode("node-1", 8), gpuNode("node-2", 8), lowPod,
+		priorityClass("low", 40), priorityClass("high", 1000),
+	}
+	kaiObjects := []runtime.Object{teamQueue(), lowPodGroup}
+	if !node2Free {
+		highPod, highPodGroup := runningJob("high-job", "node-2", "high", 8, now.Add(-10*time.Minute))
+		kubeObjects = append(kubeObjects, highPod)
+		kaiObjects = append(kaiObjects, highPodGroup)
+	}
+	return newTestEngine(t, now, kubeObjects, kaiObjects)
 }
 
 func TestEvaluate(t *testing.T) {
 	now := time.Now()
 
 	tests := []struct {
-		name          string
-		candidate     ProjectedJob
-		committed     []ProjectedJob
-		expectedKind  VerdictKind
-		expectedNodes map[string]int
-		expectVictim  string
-		expectReason  string
+		name         string
+		node2Free    bool
+		job          render.Job
+		expectedKind core.VerdictKind
+		expectReason string
 	}{
 		{
-			name:          "fits into free capacity",
-			candidate:     projected("train", "high", 1, 8, now),
-			expectedKind:  FitsFree,
-			expectedNodes: map[string]int{"node-2": 1},
+			name:         "fits into free capacity",
+			node2Free:    true,
+			job:          job("train", "high", 1, 8, now),
+			expectedKind: core.FitsFree,
 		},
 		{
-			name:          "committed job takes the free node, so the candidate preempts the low-priority job",
-			candidate:     projected("train", "high", 1, 8, now),
-			committed:     []ProjectedJob{projected("earlier", "high", 1, 8, now.Add(-time.Minute))},
-			expectedKind:  FitsWithEviction,
-			expectedNodes: map[string]int{"node-1": 1},
-			expectVictim:  "low-job",
+			name:         "preempts the low-priority job when no node is free",
+			job:          job("train", "high", 1, 8, now),
+			expectedKind: core.FitsWithEviction,
 		},
 		{
-			name: "candidate within its preemption delay does not evict",
-			candidate: func() ProjectedJob {
-				job := projected("train", "high", 1, 8, now)
-				job.PreemptionDelay = &metav1.Duration{Duration: time.Hour}
-				return job
+			name: "does not evict within its preemption delay",
+			job: func() render.Job {
+				j := job("train", "high", 1, 8, now)
+				j.PreemptionDelay = &metav1.Duration{Duration: time.Hour}
+				return j
 			}(),
-			committed:    []ProjectedJob{projected("earlier", "high", 1, 8, now.Add(-time.Minute))},
-			expectedKind: NoFit,
+			expectedKind: core.NoFit,
 			expectReason: "preemption",
 		},
 		{
 			name: "GPUs set only as limits are requested",
-			candidate: func() ProjectedJob {
-				job := projected("train", "high", 1, 8, now)
-				job.PodSets[0].Template.Spec.Containers[0].Resources.Requests = nil
-				return job
+			job: func() render.Job {
+				j := job("train", "high", 1, 8, now)
+				j.PodSets[0].Template.Spec.Containers[0].Resources.Requests = nil
+				return j
 			}(),
-			committed:     []ProjectedJob{projected("earlier", "high", 1, 8, now.Add(-time.Minute))},
-			expectedKind:  FitsWithEviction,
-			expectedNodes: map[string]int{"node-1": 1},
-			expectVictim:  "low-job",
+			expectedKind: core.FitsWithEviction,
 		},
 		{
 			name:         "gang larger than the cluster does not fit",
-			candidate:    projected("huge", "high", 3, 8, now),
-			expectedKind: NoFit,
+			node2Free:    true,
+			job:          job("huge", "high", 3, 8, now),
+			expectedKind: core.NoFit,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			shadow, kubeClient, kaiClient := halfFullCluster(t, now)
+			engine, kubeClient, kaiClient := testCluster(t, now, test.node2Free)
 
-			verdict, err := shadow.Evaluate(test.candidate, test.committed)
+			verdict, err := engine.Evaluate(context.Background(), request(test.job))
 			require.NoError(t, err)
 
-			assert.Equal(t, test.expectedKind, verdict.Kind, verdict.Summary())
-			if test.expectedNodes != nil {
-				assert.Equal(t, test.expectedNodes, verdict.Placement)
-			}
-			if test.expectVictim != "" {
-				require.Len(t, verdict.Victims, 1)
-				assert.Equal(t, test.expectVictim, verdict.Victims[0].PodGroup)
-				assert.Equal(t, int64(8), verdict.Victims[0].GPUs)
-			}
+			assert.Equal(t, test.expectedKind, verdict.Kind, verdict.String())
+			assert.Equal(t, now, verdict.SnapshotTime)
 			if test.expectReason != "" {
 				assert.Contains(t, verdict.Reason, test.expectReason)
 			}
@@ -268,19 +267,24 @@ func TestEvaluate(t *testing.T) {
 	}
 }
 
-func TestEvaluateLeavesNoProjectedObjectsBehind(t *testing.T) {
+func TestEvaluateLeavesNoRequestBehind(t *testing.T) {
 	now := time.Now()
-	shadow, _, _ := halfFullCluster(t, now)
+	engine, _, _ := testCluster(t, now, true)
 
-	_, err := shadow.Evaluate(projected("train", "high", 1, 8, now), nil)
+	_, err := engine.Evaluate(context.Background(), request(job("train", "high", 1, 8, now)))
 	require.NoError(t, err)
 
-	podGroups, err := shadow.overlay.ListPodGroups()
-	require.NoError(t, err)
-	assert.Len(t, podGroups, 1)
-	pods, err := shadow.overlay.ListPods()
-	require.NoError(t, err)
-	assert.Len(t, pods, 1)
+	podGroups, pods := core.OverlayCounts(engine)
+	assert.Zero(t, podGroups)
+	assert.Zero(t, pods)
+}
+
+func TestEvaluateRejectsRequestWithoutPodGroup(t *testing.T) {
+	now := time.Now()
+	engine, _, _ := testCluster(t, now, true)
+
+	_, err := engine.Evaluate(context.Background(), core.Request{ID: "empty"})
+	assert.Error(t, err)
 }
 
 func assertNoWrites(t *testing.T, actions []k8stesting.Action) {

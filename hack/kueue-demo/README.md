@@ -1,13 +1,13 @@
 # KAI + MultiKueue demo
 
 Phase 1 of the KAI <> MultiKueue integration: a KAI admission check on each worker cluster.
-`kai-kueue-admission` runs the KAI scheduler in memory, adds a PodGroup projected from each pending Kueue Workload, and runs one scheduling cycle without writing anything to the cluster.
+The [placement advisor](../../docs/developer/designs/placement-advisor/README.md) runs the KAI scheduler in memory. Its Kueue frontend renders a PodGroup and pods from each pending Kueue Workload, and the advisor runs one scheduling cycle on them without writing anything to the cluster.
 It sets the `kai` admission check to Ready only when KAI would place the whole gang, so MultiKueue dispatches the job to a worker that can actually run it.
 
 ## Layout
 
 - `manager`: Kueue with MultiKueue and a pass-through ClusterQueue that dispatches to every worker.
-- `worker1`, `worker2`: two nodes with 8 fake GPUs each, KAI, Kueue with a pass-through ClusterQueue, and `kai-kueue-admission`.
+- `worker1`, `worker2`: two nodes with 8 fake GPUs each, KAI, Kueue with a pass-through ClusterQueue, and the placement advisor (`kai-placement-advisor`).
 
 Kueue quota never blocks admission, so every placement and eviction decision is KAI's.
 Priority classes are `low` (40), `medium` (70) and `high` (1000); KAI treats 100 and above as non-preemptible.
@@ -15,9 +15,10 @@ Priority classes are `low` (40), `medium` (70) and `high` (1000); KAI treats 100
 ## Admission rule
 
 A workload is admitted when the dry run places it into free capacity.
-It may be admitted with evictions only once its projected PodGroup's preemption delay (`PREEMPTION_DELAY`, counted from the worker Workload's creation) has passed.
-Each verdict is stored as JSON in the Workload's `kai.scheduler/kueue-verdict` annotation, and summarized in the admission check message.
-Workloads the controller admitted whose pods don't exist yet are added to the snapshot, so two workloads aren't admitted onto the same free capacity.
+It may be admitted with evictions only once its rendered PodGroup's preemption delay (`PREEMPTION_DELAY`, counted from the worker Workload's creation) has passed.
+The verdict (`FitsFree`, `FitsWithEviction`, or `NoFit` with a reason) is shown in the admission check message.
+Pending workloads are evaluated again every 5 seconds.
+Each evaluation covers one workload, so workloads admitted but not yet running aren't counted: two workloads can be admitted onto the same free capacity, and the later one stays pending in KAI until Kueue requeues it (WaitForPodsReady, if enabled).
 
 ## Running it
 
@@ -34,7 +35,7 @@ Clean up with `kind delete clusters manager worker1 worker2`.
 ### On existing clusters
 
 `setup-existing.sh` targets clusters that already run KAI, Kueue, fake GPUs and a MultiKueue manager, with one `<cluster>.kubeconfig` per cluster in `KUBECONFIG_DIR`.
-It builds KAI and `kai-kueue-admission` from this checkout, pushes them to `IMAGE_REPO`, upgrades KAI on the workers, and deploys the controller with the flags of each worker's own scheduler.
+It builds KAI and the placement advisor from this checkout, pushes them to `IMAGE_REPO`, upgrades KAI on the workers, and deploys the advisor with the flags of each worker's own scheduler.
 `demo.sh` takes the clusters' names, namespace, queues and priority classes from the environment:
 
 ```sh

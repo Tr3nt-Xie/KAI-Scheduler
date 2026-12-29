@@ -4,8 +4,8 @@
 #
 # Sets the demo up on existing clusters that already run KAI, Kueue, fake GPUs, and a MultiKueue manager
 # with a ClusterQueue named cluster-queue on every worker.
-# Builds KAI and kai-kueue-admission from this checkout, pushes them to IMAGE_REPO, upgrades KAI on the workers,
-# and deploys kai-kueue-admission next to it. The manager is left as it is.
+# Builds KAI and the placement advisor from this checkout, pushes them to IMAGE_REPO, upgrades KAI on the workers,
+# and deploys the placement advisor next to it. The manager is left as it is.
 #
 # Environment:
 #   KUBECONFIG_DIR     directory with one <cluster>.kubeconfig per cluster (required)
@@ -30,7 +30,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 : "${KAI_QUEUE:=kueue-demo}"
 : "${PREEMPTION_DELAY:=60s}"
 
-SERVICES="podgrouper scheduler binder resourcereservation scalingpod nodescaleadjuster podgroupcontroller queuecontroller admission operator numa-placement-exporter helm-hooks kai-kueue-admission"
+SERVICES="podgrouper scheduler binder resourcereservation scalingpod nodescaleadjuster podgroupcontroller queuecontroller admission operator numa-placement-exporter helm-hooks placement-advisor"
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/kueue-demo-XXXXXX")
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
@@ -82,7 +82,7 @@ helm package "${REPO_ROOT}/deployments/kai-scheduler" -d "${WORK_DIR}" --app-ver
 for worker in ${WORKERS}; do
   upgrade_kai "${worker}"
   apply_worker_objects "${worker}"
-  install_admission "${worker}" "${IMAGE_REPO}/kai-kueue-admission:${VERSION}" Always "${PULL_SECRET}"
+  install_admission "${worker}" "${IMAGE_REPO}/placement-advisor:${VERSION}" Always "${PULL_SECRET}"
 done
 
 log "Demo ready on ${WORKERS}. Workers still run in baseline mode; switch with demo.sh mode kai."

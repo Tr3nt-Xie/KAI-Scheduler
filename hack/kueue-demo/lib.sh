@@ -31,24 +31,24 @@ hc() {
 }
 
 # install_admission <cluster> <image> <pull policy> [pull secret]
-# Deploys kai-kueue-admission with the flags of the cluster's own KAI scheduler, so the dry run matches it.
+# Deploys the placement advisor with the flags of the cluster's own KAI scheduler, so the dry run matches it.
 install_admission() {
   local cluster=$1 image=$2 pull_policy=$3 pull_secret=$4
-  log "Installing kai-kueue-admission on ${cluster}"
+  log "Installing the placement advisor on ${cluster}"
   local scheduler_args args pull_secrets='[]'
   scheduler_args=$(kc "${cluster}" -n kai-scheduler get deployment kai-scheduler-default \
     -o jsonpath='{.spec.template.spec.containers[0].args}')
   args=$(jq -c --arg delay "${PREEMPTION_DELAY}" \
-    '[.[] | select(startswith("--listen-address") | not)] + ["--preemption-delay=" + $delay, "--v=3"]' <<<"${scheduler_args}")
+    '[.[] | select(startswith("--listen-address") | not)] + ["--kueue-preemption-delay=" + $delay, "--v=3"]' <<<"${scheduler_args}")
   [[ -n "${pull_secret}" ]] && pull_secrets="[{\"name\":\"${pull_secret}\"}]"
 
-  kc "${cluster}" apply -f "${DEMO_DIR}/manifests/kai-kueue-admission.yaml"
-  kc "${cluster}" -n kai-scheduler patch deployment kai-kueue-admission --type json -p "[
+  kc "${cluster}" apply -f "${DEMO_DIR}/manifests/placement-advisor.yaml"
+  kc "${cluster}" -n kai-scheduler patch deployment kai-placement-advisor --type json -p "[
     {\"op\": \"replace\", \"path\": \"/spec/template/spec/containers/0/image\", \"value\": \"${image}\"},
     {\"op\": \"replace\", \"path\": \"/spec/template/spec/containers/0/imagePullPolicy\", \"value\": \"${pull_policy}\"},
     {\"op\": \"replace\", \"path\": \"/spec/template/spec/containers/0/args\", \"value\": ${args}},
     {\"op\": \"add\", \"path\": \"/spec/template/spec/imagePullSecrets\", \"value\": ${pull_secrets}}
   ]"
-  kc "${cluster}" -n kai-scheduler rollout restart deployment/kai-kueue-admission
-  kc "${cluster}" -n kai-scheduler rollout status deployment/kai-kueue-admission --timeout=300s
+  kc "${cluster}" -n kai-scheduler rollout restart deployment/kai-placement-advisor
+  kc "${cluster}" -n kai-scheduler rollout status deployment/kai-placement-advisor --timeout=300s
 }

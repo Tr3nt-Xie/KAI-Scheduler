@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Creates the KAI + MultiKueue demo: one manager kind cluster and WORKERS kind clusters with fake GPU nodes.
-# Each worker runs KAI, Kueue, and kai-kueue-admission; the manager runs Kueue with MultiKueue.
+# Each worker runs KAI, Kueue, and the placement advisor; the manager runs Kueue with MultiKueue.
 #
 # Environment:
 #   WORKERS            worker cluster names (default "worker1 worker2")
@@ -133,10 +133,10 @@ install_kai() {
 }
 
 build_admission() {
-  ADMISSION_IMAGE="${LOCAL_REGISTRY}/kai-kueue-admission:demo"
+  ADMISSION_IMAGE="${LOCAL_REGISTRY}/placement-advisor:demo"
   log "Building ${ADMISSION_IMAGE}"
   make -C "${REPO_ROOT}" builder "build-go-${ARCH}" docker-build-generic \
-    SERVICE_NAME=kai-kueue-admission DOCKER_REPO_BASE="${LOCAL_REGISTRY}" VERSION=demo \
+    SERVICE_NAME=placement-advisor DOCKER_REPO_BASE="${LOCAL_REGISTRY}" VERSION=demo \
     DOCKER_BUILD_PLATFORM="linux/${ARCH}"
 }
 

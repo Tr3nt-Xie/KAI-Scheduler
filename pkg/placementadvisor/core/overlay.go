@@ -1,7 +1,7 @@
 // Copyright 2026 NVIDIA CORPORATION
 // SPDX-License-Identifier: Apache-2.0
 
-package shadow
+package core
 
 import (
 	"sync"
@@ -15,8 +15,8 @@ import (
 	"github.com/kai-scheduler/api/scheduling/v2alpha2"
 )
 
-// overlayLister adds projected PodGroups and pods to what the cluster listers return,
-// so a snapshot treats projected jobs exactly like real pending ones.
+// overlayLister adds the requested PodGroup and pods to what the cluster listers return,
+// so a snapshot treats them exactly like real pending ones.
 type overlayLister struct {
 	data_lister.DataLister
 
